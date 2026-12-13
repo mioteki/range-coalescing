@@ -61,10 +61,7 @@ func Execute(
 	}
 
 	out := make([][]byte, numFragments)
-	workers := concurrency
-	if workers > len(plan) {
-		workers = len(plan)
-	}
+	workers := min(concurrency, len(plan))
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

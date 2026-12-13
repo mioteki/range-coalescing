@@ -117,15 +117,11 @@ func Plan(fragments []Fragment, opts PlanOptions) ([]PlannedRange, error) {
 			fStart := entry.frag.Offset
 			fEnd := fStart + entry.frag.Length
 
-			gap := fStart - curEnd
-			if gap < 0 {
-				gap = 0 // overlapping or duplicate fragments
-			}
+			gap := max(fStart-curEnd,
+				// overlapping or duplicate fragments
+				0)
 
-			newEnd := curEnd
-			if fEnd > newEnd {
-				newEnd = fEnd
-			}
+			newEnd := max(fEnd, curEnd)
 			newLen := newEnd - curStart
 
 			canMerge := gap <= opts.GapSize &&

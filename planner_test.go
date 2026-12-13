@@ -69,7 +69,7 @@ func buildControlWorkload() ([]Fragment, []byte) {
 	gaps := []int64{4 * KiB, 32 * KiB, 96 * KiB, 384 * KiB, 768 * KiB}
 	frags := make([]Fragment, 0, 6)
 	var off int64
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		frags = append(frags, Fragment{
 			ArchiveKey: "archive_01.zip",
 			Offset:     off,
@@ -204,8 +204,8 @@ func TestPlanEdgeCases(t *testing.T) {
 		frags := []Fragment{
 			{ArchiveKey: "b.zip", Offset: 100, Length: 50},
 			{ArchiveKey: "a.zip", Offset: 10, Length: 30},
-			{ArchiveKey: "a.zip", Offset: 20, Length: 40}, // overlaps [10,40) -> [10,60)
-			{ArchiveKey: "a.zip", Offset: 20, Length: 40}, // duplicate
+			{ArchiveKey: "a.zip", Offset: 20, Length: 40},  // overlaps [10,40) -> [10,60)
+			{ArchiveKey: "a.zip", Offset: 20, Length: 40},  // duplicate
 			{ArchiveKey: "b.zip", Offset: 150, Length: 20}, // adjacent (gap = 0)
 		}
 		plan, err := Plan(frags, PlanOptions{GapSize: 0, RangeSize: 1024, ItemsInRange: 10})
@@ -257,7 +257,7 @@ func TestPlanEdgeCases(t *testing.T) {
 func TestExecuteConcurrencyAndCancellation(t *testing.T) {
 	objs := make(map[string][]byte)
 	var frags []Fragment
-	for a := 0; a < 8; a++ {
+	for a := range 8 {
 		key := fmt.Sprintf("arc_%02d.zip", a)
 		objs[key] = bytes.Repeat([]byte{byte(a + 1)}, 64*KiB)
 		frags = append(frags, Fragment{ArchiveKey: key, Offset: 0, Length: 4 * KiB})
@@ -286,7 +286,7 @@ func benchmarkPlanN(b *testing.B, n, archives int) {
 	frags := make([]Fragment, 0, n)
 	perArch := n / archives
 	rem := n % archives
-	for a := 0; a < archives; a++ {
+	for a := range archives {
 		cnt := perArch
 		if a < rem {
 			cnt++
