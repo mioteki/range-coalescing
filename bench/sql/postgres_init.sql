@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS archives (
+    id UUID PRIMARY KEY,
+    size BIGINT NOT NULL
+);
