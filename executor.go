@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 )
 
 var (
+	// ErrNilReader indicates a nil RangeReader was supplied.
+	ErrNilReader = errors.New("nil RangeReader")
 	// ErrInvalidConcurrency indicates a non-positive concurrency limit.
 	ErrInvalidConcurrency = errors.New("concurrency must be positive")
+	// ErrInvalidPlan indicates an inconsistent or out-of-bounds execution plan.
+	ErrInvalidPlan = errors.New("invalid plan")
 	// ErrShortRead indicates that RangeReader returned fewer bytes than requested.
 	ErrShortRead = errors.New("short range read")
 )
@@ -29,7 +34,7 @@ func Fetch(
 	concurrency int,
 ) ([][]byte, error) {
 	if reader == nil {
-		return nil, errors.New("nil RangeReader")
+		return nil, ErrNilReader
 	}
 	if concurrency <= 0 {
 		return nil, fmt.Errorf("%w: got %d", ErrInvalidConcurrency, concurrency)
@@ -51,12 +56,15 @@ func Execute(
 	concurrency int,
 ) ([][]byte, error) {
 	if reader == nil {
-		return nil, errors.New("nil RangeReader")
+		return nil, ErrNilReader
 	}
 	if concurrency <= 0 {
 		return nil, fmt.Errorf("%w: got %d", ErrInvalidConcurrency, concurrency)
 	}
-	if numFragments == 0 || len(plan) == 0 {
+	if err := validatePlan(numFragments, plan); err != nil {
+		return nil, err
+	}
+	if numFragments == 0 {
 		return nil, nil
 	}
 
@@ -80,10 +88,8 @@ func Execute(
 		})
 	}
 
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for pr := range jobs {
 				if runCtx.Err() != nil {
 					return
@@ -105,15 +111,13 @@ func Execute(
 					out[item.InputIndex] = fragBytes
 				}
 			}
-		}()
+		})
 	}
 
-feed:
-	for _, pr := range plan {
+	for i := 0; i < len(plan) && runCtx.Err() == nil; i++ {
 		select {
 		case <-runCtx.Done():
-			break feed
-		case jobs <- pr:
+		case jobs <- plan[i]:
 		}
 	}
 	close(jobs)
@@ -126,4 +130,40 @@ feed:
 		return nil, err
 	}
 	return out, nil
+}
+
+func validatePlan(numFragments int, plan []PlannedRange) error {
+	if numFragments < 0 {
+		return fmt.Errorf("%w: negative numFragments %d", ErrInvalidPlan, numFragments)
+	}
+	if numFragments == 0 && len(plan) == 0 {
+		return nil
+	}
+	if numFragments == 0 || len(plan) == 0 {
+		return fmt.Errorf("%w: numFragments=%d with %d planned ranges", ErrInvalidPlan, numFragments, len(plan))
+	}
+
+	seen := make([]bool, numFragments)
+	for i, pr := range plan {
+		if pr.ArchiveKey == "" {
+			return fmt.Errorf("%w: range %d has empty ArchiveKey", ErrInvalidPlan, i)
+		}
+		if pr.Offset < 0 || pr.Length <= 0 || pr.Length > math.MaxInt64-pr.Offset {
+			return fmt.Errorf("%w: range %d has invalid bounds [%d, +%d)", ErrInvalidPlan, i, pr.Offset, pr.Length)
+		}
+		for j, item := range pr.Items {
+			if item.InputIndex < 0 || item.InputIndex >= numFragments {
+				return fmt.Errorf("%w: range %d item %d has out-of-range InputIndex %d", ErrInvalidPlan, i, j, item.InputIndex)
+			}
+			if seen[item.InputIndex] {
+				return fmt.Errorf("%w: duplicate InputIndex %d", ErrInvalidPlan, item.InputIndex)
+			}
+			seen[item.InputIndex] = true
+			if item.LocalOffset < 0 || item.Length <= 0 || item.Length > pr.Length || item.LocalOffset > pr.Length-item.Length {
+				return fmt.Errorf("%w: range %d item %d slice [%d, +%d) exceeds range length %d",
+					ErrInvalidPlan, i, j, item.LocalOffset, item.Length, pr.Length)
+			}
+		}
+	}
+	return nil
 }

@@ -1,6 +1,6 @@
 services:
   minio:
-    image: cgr.dev/chainguard/minio:latest
+    image: cgr.dev/chainguard/minio@sha256:8f5871e8b468f4495c6c25abd7823e8b41dd8e74eb3c6befc0447a22bcb24ad5
     user: "0:0"
     command: server /data --console-address ":9001"
     environment:
@@ -18,7 +18,7 @@ services:
       retries: 10
 
   minio-init:
-    image: cgr.dev/chainguard/minio:latest
+    image: cgr.dev/chainguard/minio@sha256:8f5871e8b468f4495c6c25abd7823e8b41dd8e74eb3c6befc0447a22bcb24ad5
     depends_on:
       minio:
         condition: service_healthy

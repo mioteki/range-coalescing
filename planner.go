@@ -1,15 +1,19 @@
+// Package rangecoalesce plans and executes coalesced byte-range reads against S3-compatible object storage.
 package rangecoalesce
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"math"
+	"slices"
 )
 
 var (
 	// ErrInvalidOption indicates a negative planning constraint.
 	ErrInvalidOption = errors.New("invalid plan option")
-	// ErrInvalidFragment indicates a fragment with an empty key, negative offset, or non-positive length.
+	// ErrInvalidFragment indicates a fragment with an empty key, negative offset, non-positive length, or offset+length overflow.
 	ErrInvalidFragment = errors.New("invalid fragment")
 )
 
@@ -74,105 +78,126 @@ func Plan(fragments []Fragment, opts PlanOptions) ([]PlannedRange, error) {
 	}
 
 	byKey := make(map[string][]indexedFragment)
-	keys := make([]string, 0)
 	for i, f := range fragments {
 		if f.ArchiveKey == "" {
 			return nil, fmt.Errorf("%w: fragment %d has empty ArchiveKey", ErrInvalidFragment, i)
 		}
-		if f.Offset < 0 || f.Length <= 0 {
+		if f.Offset < 0 || f.Length <= 0 || f.Length > math.MaxInt64-f.Offset {
 			return nil, fmt.Errorf("%w: fragment %d has range [%d, +%d)", ErrInvalidFragment, i, f.Offset, f.Length)
-		}
-		if _, exists := byKey[f.ArchiveKey]; !exists {
-			keys = append(keys, f.ArchiveKey)
 		}
 		byKey[f.ArchiveKey] = append(byKey[f.ArchiveKey], indexedFragment{
 			inputIdx: i,
 			frag:     f,
 		})
 	}
-	sort.Strings(keys)
 
-	result := make([]PlannedRange, 0, len(keys))
-	for _, key := range keys {
+	// Single backing slice avoids per-range growth allocations; 3-index slicing prevents append aliasing.
+	allItems := make([]ItemPlacement, 0, len(fragments))
+	result := make([]PlannedRange, 0, len(byKey))
+
+	for _, key := range slices.Sorted(maps.Keys(byKey)) {
 		list := byKey[key]
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].frag.Offset != list[j].frag.Offset {
-				return list[i].frag.Offset < list[j].frag.Offset
-			}
-			if list[i].frag.Length != list[j].frag.Length {
-				return list[i].frag.Length < list[j].frag.Length
-			}
-			return list[i].inputIdx < list[j].inputIdx
+		slices.SortFunc(list, func(a, b indexedFragment) int {
+			return cmp.Or(
+				cmp.Compare(a.frag.Offset, b.frag.Offset),
+				cmp.Compare(a.frag.Length, b.frag.Length),
+				cmp.Compare(a.inputIdx, b.inputIdx),
+			)
 		})
 
+		itemStart := len(allItems)
 		curStart := list[0].frag.Offset
-		curEnd := list[0].frag.Offset + list[0].frag.Length
-		curItems := []ItemPlacement{{
+		curEnd := curStart + list[0].frag.Length
+		allItems = append(allItems, ItemPlacement{
 			InputIndex:  list[0].inputIdx,
 			LocalOffset: 0,
 			Length:      list[0].frag.Length,
-		}}
+		})
 
 		for _, entry := range list[1:] {
 			fStart := entry.frag.Offset
 			fEnd := fStart + entry.frag.Length
 
-			gap := max(fStart-curEnd,
-				// overlapping or duplicate fragments
-				0)
-
-			newEnd := max(fEnd, curEnd)
+			gap := max(fStart-curEnd, 0)
+			newEnd := max(curEnd, fEnd)
 			newLen := newEnd - curStart
 
+			itemCount := len(allItems) - itemStart
 			canMerge := gap <= opts.GapSize &&
 				(opts.RangeSize == 0 || newLen <= opts.RangeSize) &&
-				(opts.ItemsInRange == 0 || len(curItems) < opts.ItemsInRange)
+				(opts.ItemsInRange == 0 || itemCount < opts.ItemsInRange)
 
 			if canMerge {
 				curEnd = newEnd
-				curItems = append(curItems, ItemPlacement{
+				allItems = append(allItems, ItemPlacement{
 					InputIndex:  entry.inputIdx,
 					LocalOffset: fStart - curStart,
 					Length:      entry.frag.Length,
 				})
-			} else {
-				result = append(result, PlannedRange{
-					ArchiveKey: key,
-					Offset:     curStart,
-					Length:     curEnd - curStart,
-					Items:      curItems,
-				})
-				curStart = fStart
-				curEnd = fEnd
-				curItems = []ItemPlacement{{
-					InputIndex:  entry.inputIdx,
-					LocalOffset: 0,
-					Length:      entry.frag.Length,
-				}}
+				continue
 			}
+
+			itemEnd := len(allItems)
+			result = append(result, PlannedRange{
+				ArchiveKey: key,
+				Offset:     curStart,
+				Length:     curEnd - curStart,
+				Items:      allItems[itemStart:itemEnd:itemEnd],
+			})
+			itemStart = itemEnd
+			curStart = fStart
+			curEnd = fEnd
+			allItems = append(allItems, ItemPlacement{
+				InputIndex:  entry.inputIdx,
+				LocalOffset: 0,
+				Length:      entry.frag.Length,
+			})
 		}
 
+		itemEnd := len(allItems)
 		result = append(result, PlannedRange{
 			ArchiveKey: key,
 			Offset:     curStart,
 			Length:     curEnd - curStart,
-			Items:      curItems,
+			Items:      allItems[itemStart:itemEnd:itemEnd],
 		})
 	}
 
 	return result, nil
 }
 
-// ComputeStats calculates request count, useful bytes, total bytes, and excess bytes for a plan.
+// ComputeStats calculates request count, unique useful bytes, total bytes, and excess bytes for a plan.
 func ComputeStats(fragments []Fragment, plan []PlannedRange) PlanStats {
 	var s PlanStats
 	s.Requests = len(plan)
-	for _, f := range fragments {
-		s.UsefulBytes += f.Length
-	}
 	for _, p := range plan {
 		s.TotalBytes += p.Length
 	}
-	s.ExcessBytes = s.TotalBytes - s.UsefulBytes
+	if len(fragments) > 0 {
+		sorted := slices.Clone(fragments)
+		slices.SortFunc(sorted, func(a, b Fragment) int {
+			return cmp.Or(
+				cmp.Compare(a.ArchiveKey, b.ArchiveKey),
+				cmp.Compare(a.Offset, b.Offset),
+				cmp.Compare(a.Length, b.Length),
+			)
+		})
+		curKey := sorted[0].ArchiveKey
+		curStart := sorted[0].Offset
+		curEnd := curStart + sorted[0].Length
+		for _, f := range sorted[1:] {
+			fEnd := f.Offset + f.Length
+			if f.ArchiveKey != curKey || f.Offset > curEnd {
+				s.UsefulBytes += curEnd - curStart
+				curKey = f.ArchiveKey
+				curStart = f.Offset
+				curEnd = fEnd
+				continue
+			}
+			curEnd = max(curEnd, fEnd)
+		}
+		s.UsefulBytes += curEnd - curStart
+	}
+	s.ExcessBytes = max(s.TotalBytes-s.UsefulBytes, 0)
 	return s
 }
